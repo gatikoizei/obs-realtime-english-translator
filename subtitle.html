@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <style>
+    body {
+      margin: 0;
+      padding: 20px;
+      background-color: rgba(0, 0, 0, 0);
+      overflow: hidden;
+      font-family: "Segoe UI", "Meiryo", sans-serif;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      height: 100vh;
+      box-sizing: border-box;
+    }
+    #subtitle {
+      max-width: 100%;
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+      line-height: 1.3;
+      font-size: 40px;
+      font-weight: 700;
+      color: #ffffff;
+      text-align: center;
+      text-shadow:
+        -2px -2px 0 #000,
+         2px -2px 0 #000,
+        -2px  2px 0 #000,
+         2px  2px 0 #000,
+         0px  4px 10px rgba(0, 0, 0, 0.85);
+      transition: opacity 0.25s ease;
+    }
+  </style>
+</head>
+<body>
+  <div id="subtitle"></div>
+  <script>
+    const subEl = document.getElementById('subtitle');
+    let lastText = '';
+
+    async function fetchSubtitle() {
+      try {
+        const res = await fetch('/api/text');
+        const data = await res.json();
+
+        subEl.style.fontSize = data.fontSize + 'px';
+        subEl.style.color = data.color;
+
+        if (data.text !== lastText) {
+          lastText = data.text;
+          subEl.style.opacity = data.text ? '1' : '0';
+          subEl.textContent = data.text;
+        }
+      } catch (e) {}
+    }
+    setInterval(fetchSubtitle, 300);
+  </script>
+</body>
+</html>
