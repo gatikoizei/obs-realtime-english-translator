@@ -52,12 +52,14 @@ def resource_path(relative_path):
     return os.path.join(os.path.abspath("."), relative_path)
 
 SAMPLE_RATE = 16000
-CHUNK_DURATION = 0.1       # 0.1秒ごとに音量判定
-PRE_ROLL_CHUNKS = 4        # 喋り出しの0.4秒前から遡って録音（頭切れ防止）
-SILENCE_END_SEC = 0.9      # 0.9秒無音が続いたら1文の終わりと判定
-MAX_SPEECH_SEC = 10.0      # 連続発話の最大秒数
-MIN_SPEECH_SEC = 0.5       # 0.5秒未満の単発ノイズは無視
-CLEAR_TIMEOUT = 6.0        # 字幕を消すまでの秒数
+CHUNK_DURATION = 0.1          # 0.1秒ごとに音量判定
+PRE_ROLL_CHUNKS = 3           # 喋り出しの0.3秒前から遡って録音（頭切れ防止）
+SILENCE_END_SEC = 0.55        # 0.55秒無音が続いたら1文の終わりと判定
+SOFT_MAX_SPEECH_SEC = 2.5     # 2.5秒以上喋っていたら短い息継ぎ(0.25秒)で即確定
+SOFT_SILENCE_SEC = 0.25       # 長文時の息継ぎ区切り時間
+HARD_MAX_SPEECH_SEC = 4.0     # 息継ぎなしでも最大4.0秒で強制分割してリアルタイム表示
+MIN_SPEECH_SEC = 0.4          # 0.4秒未満の単発ノイズは無視
+CLEAR_TIMEOUT = 6.0           # 字幕を消すまでの秒数
 MODEL_SIZE = "large-v3"
 SERVER_URL = "http://127.0.0.1:8765"
 
@@ -87,6 +89,7 @@ HALLUCINATION_BLACKLIST = {
 }
 
 audio_queue = queue.Queue()
+translate_queue = queue.Queue(maxsize=3)
 current_subtitle = ""
 last_update_time = 0
 subtitle_settings = {
@@ -140,7 +143,7 @@ def is_hallucination(text: str) -> bool:
 class TranslatorGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("OBS リアルタイム英語翻訳 v2.3")
+        self.root.title("OBS リアルタイム英語翻訳 v2.4")
         self.root.geometry("470x570")
         self.root.resizable(False, False)
 
@@ -155,6 +158,7 @@ class TranslatorGUI:
 
         self.start_mic_monitor()
         threading.Thread(target=self.audio_worker, daemon=True).start()
+        threading.Thread(target=self.translate_worker, daemon=True).start()
         threading.Thread(target=self.run_flask, daemon=True).start()
         threading.Thread(target=self.init_model, daemon=True).start()
 
@@ -270,7 +274,7 @@ class TranslatorGUI:
     def init_model(self):
         try:
             self.model = WhisperModel(MODEL_SIZE, device="cuda", compute_type="float16")
-            mode_text = "準備完了（GPU 高精度モード）"
+            mode_text = "準備完了（GPU 超低遅延モード）"
         except Exception:
             self.model = WhisperModel("medium", device="cpu", compute_type="int8")
             mode_text = "準備完了（CPU 互換モード）"
@@ -284,6 +288,11 @@ class TranslatorGUI:
     def toggle_translation(self):
         if self.is_translating:
             self.is_translating = False
+            while not translate_queue.empty():
+                try:
+                    translate_queue.get_nowait()
+                except queue.Empty:
+                    break
             self.toggle_btn.configure(text="翻訳を開始")
             self.status_var.set("停止中（マイク音量モニターのみ稼働中）")
         else:
@@ -371,17 +380,38 @@ class TranslatorGUI:
 
             active_sec = len(speech_chunks) * CHUNK_DURATION
 
-            if is_speaking and (silence_sec >= SILENCE_END_SEC or active_sec >= MAX_SPEECH_SEC):
+            # 1) 通常の無音終了 / 2) 長文の短い息継ぎ早切り / 3) 4秒上限での強制分割
+            should_flush = (
+                silence_sec >= SILENCE_END_SEC
+                or (active_sec >= SOFT_MAX_SPEECH_SEC and silence_sec >= SOFT_SILENCE_SEC)
+                or active_sec >= HARD_MAX_SPEECH_SEC
+            )
+
+            if is_speaking and should_flush:
                 if active_sec >= (MIN_SPEECH_SEC + PRE_ROLL_CHUNKS * CHUNK_DURATION):
                     audio_data = np.concatenate(speech_chunks)
-                    self.root.after(0, lambda: self.status_var.set("英語へ翻訳中..."))
-                    self.process_audio(audio_data)
+                    if translate_queue.full():
+                        try:
+                            translate_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                    translate_queue.put_nowait(audio_data)
 
                 speech_chunks.clear()
                 is_speaking = False
                 silence_sec = 0.0
                 if self.is_translating:
                     self.root.after(0, lambda: self.status_var.set("待機中（音声入力待ち...）"))
+
+    def translate_worker(self):
+        while True:
+            audio_data = translate_queue.get()
+            if not self.is_translating:
+                continue
+            self.root.after(0, lambda: self.status_var.set("英語へ翻訳中..."))
+            self.process_audio(audio_data)
+            if self.is_translating and translate_queue.empty():
+                self.root.after(0, lambda: self.status_var.set("待機中（音声入力待ち...）"))
 
     def process_audio(self, audio_data):
         global current_subtitle, last_update_time
@@ -390,8 +420,8 @@ class TranslatorGUI:
                 audio_data,
                 language="ja",
                 task="translate",
-                beam_size=5,
-                best_of=5,
+                beam_size=1,
+                best_of=1,
                 temperature=0.0,
                 condition_on_previous_text=False,
                 repetition_penalty=1.3,
@@ -399,7 +429,7 @@ class TranslatorGUI:
                 compression_ratio_threshold=1.8,
                 no_speech_threshold=0.5,
                 vad_filter=True,
-                vad_parameters=dict(threshold=0.2, min_silence_duration_ms=400, speech_pad_ms=300)
+                vad_parameters=dict(threshold=0.2, min_silence_duration_ms=250, speech_pad_ms=150)
             )
             raw_text = " ".join([seg.text.strip() for seg in segments]).strip()
             text = clean_repeated_text(raw_text)
